@@ -22,15 +22,20 @@ function Get-DeviceKey([string]$Uuid) {
     } finally {$provider.Dispose()}
 }
 
+function Test-ColorfulBoard([string]$Device,[string]$Subsystem) {
+    return ($Device -match '\A0x[0-9A-F]{4}10DE\z' -and $Subsystem -match '\A0x[0-9A-F]{4}7377\z')
+}
+
 function Read-NvidiaBoard([string]$Exe) {
-    $names='uuid,name,driver_version,pci.device_id,pci.sub_device_id,temperature.gpu,utilization.gpu,memory.used,memory.total,fan.speed,power.draw,power.limit,power.min_limit,power.max_limit,power.default_limit,clocks.current.graphics,clocks.current.memory'
+    $names='uuid,name,driver_version,pci.device_id,pci.sub_device_id,temperature.gpu,utilization.gpu,memory.used,memory.total,fan.speed,power.draw,power.limit,power.min_limit,power.max_limit,power.default_limit,clocks.current.graphics,clocks.current.memory,pci.bus_id'
     $rows=& $Exe "--query-gpu=$names" '--format=csv,noheader,nounits'
     if ($LASTEXITCODE -ne 0 -or !$rows) {throw 'NVIDIA query failed. No setting was requested.'}
     foreach ($row in $rows) {
         $v=$row -split ',\s*'
-        if ($v.Length -ne 17 -or $v[0] -notmatch '^GPU-[0-9a-fA-F-]{36}$') {throw 'Unexpected NVIDIA result.'}
+        if ($v.Length -ne 18 -or $v[0] -notmatch '^GPU-[0-9a-fA-F-]{36}$') {throw 'Unexpected NVIDIA result.'}
         [pscustomobject]@{
             Key=Get-DeviceKey $v[0]; Model=$v[1]; Driver=$v[2]; Device=$v[3]; Subsystem=$v[4]
+            PciBusId=$v[17]; IsColorful=Test-ColorfulBoard $v[3] $v[4]
             TemperatureC=Convert-GpuNumber $v[5]; LoadPct=Convert-GpuNumber $v[6]
             MemoryUsedMiB=Convert-GpuNumber $v[7]; MemoryTotalMiB=Convert-GpuNumber $v[8]
             FanPct=Convert-GpuNumber $v[9]; DrawW=Convert-GpuNumber $v[10]
@@ -49,7 +54,7 @@ function Select-Board([object[]]$Boards,[string]$Key) {
 }
 
 function Get-PowerPlan($Board,[double]$Target,[bool]$Restore) {
-    if($Board.Subsystem -notmatch '^0x[0-9A-Fa-f]{4}7377$' -or $Board.Device -notmatch '^0x[0-9A-Fa-f]{4}10DE$') {
+    if(!(Test-ColorfulBoard $Board.Device $Board.Subsystem)) {
         throw 'Power controls require an identified Colorful NVIDIA board.'
     }
     foreach ($x in @($Board.MinW,$Board.LimitW,$Board.DefaultW,$Board.MaxW,$Target)) {

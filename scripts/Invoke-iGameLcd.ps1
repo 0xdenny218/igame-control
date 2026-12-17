@@ -6,14 +6,19 @@ param(
     [string]$Media,
     [ValidatePattern('^[0-9a-fA-F]{64}$')][string]$Sha256,
     [switch]$Apply,
+    [ValidatePattern('\A[A-Fa-f0-9]{12}\z')][string]$Key,
+    [switch]$Experimental,
     [string]$Runtime="$env:LOCALAPPDATA\igame-control\2.0.0.85"
 )
 $ErrorActionPreference='Stop'
 . "$PSScriptRoot\Runtime.ps1"
 . "$PSScriptRoot\Media.ps1"
 . "$PSScriptRoot\Transfer.ps1"
+. "$PSScriptRoot\Gpu.ps1"
+. "$PSScriptRoot\LcdProfiles.ps1"
+. "$PSScriptRoot\LcdReader.ps1"
 if ($PSVersionTable.PSEdition -ne 'Desktop' -or ![Environment]::Is64BitProcess) { throw 'Use a fresh 64-bit Windows PowerShell 5.1 process.' }
-if ($Action -eq 'Status' -and $Apply) {throw 'Status is read-only.'}
+if ($Action -eq 'Status') {Assert-LcdAction $null $Action $Apply $Experimental $Key}
 if ($Action -ne 'Upload' -and ($Media -or $Sha256)) {throw 'Media arguments need -Action Upload.'}
 $base=(Get-LocalPath $Runtime).TrimEnd('\')
 Assert-Runtime $base
@@ -25,14 +30,6 @@ $oldPath=$env:PATH
 $oldCwd=[Environment]::CurrentDirectory
 $job=$null
 $panel=$null
-
-function Read-PanelState([IntPtr]$Handle) {
-    $data=New-Object iGameAPI.Contracts.LCD.LcdData
-    $method=[iGameAPI.LCD.CSharp.LCD].Assembly.GetType('iGameAPI.LCD.CSharp.LCDInterface').GetMethod('GetLCDInfo')
-    $state=[object[]]@($Handle,$data)
-    if (!$method.Invoke($null,$state)) {throw 'No LCD reply. Stop without writing.'}
-    return $state[1]
-}
 
 try {
     $locked=$mutex.WaitOne(0)
@@ -52,51 +49,56 @@ try {
         [IO.File]::WriteAllBytes($staged,$bytes)
         Assert-Digest $staged $Sha256
     }
-    $env:PATH="$base\iGameAPI;$env:SystemRoot\System32;$env:SystemRoot"
-    [Environment]::CurrentDirectory=$base
-    foreach ($name in 'iGameAPI.Contracts','iGameCenter.Contracts','iGameAPI.NVAPI.CSharp','iGameAPI.LCD.CSharp') {
-        $dll=[Reflection.Assembly]::LoadFrom("$base\$name.dll")
-        if ($dll.Location -ne "$base\$name.dll") {throw 'Unexpected assembly location.'}
-    }
-    $opened=[iGameAPI.NVAPI.CSharp.NvCard]::LoadNVAPI()
-    if (!$opened) {throw 'NVIDIA API unavailable.'}
+    $boards=@(Open-LcdReader $base $Key)
+    $opened=$true
     $cards=@([iGameAPI.NVAPI.CSharp.NvCard]::EnumNvCard())
-    $matchesFound=@($cards | Where-Object {
-        $_.Name -match 'RTX 2060 SUPER' -and $_.PCIIdentifiers.DeviceID -eq 0x1F0610DE -and
-        $_.PCIIdentifiers.subSystemId -eq 0x120B7377
-    })
-    if ($matchesFound.Count -ne 1) {throw 'Requires exactly one tested RTX 2060 SUPER (1F0610DE/120B7377). Other cards can use Get-iGameGpu.ps1.'}
-    $gpu=$matchesFound[0]
-    $before=Read-PanelState $gpu.GPUHandle
-    if ($before.version -ne [iGameAPI.Contracts.LCD.LCD_IC_VERSION]::LCD2) {throw 'Expected an LCD2 controller.'}
-    $panel=[iGameAPI.LCD.CSharp.LCD]::GetGCardLCD($gpu.GPUHandle,$null)
-    if ($panel -isnot [iGameAPI.LCD.CSharp.ILCD2]) {throw 'LCD2 interface unavailable.'}
-    $report=[ordered]@{Model=$gpu.Name; Controller='LCD2'; BeforeMode=[int]$before.currentDisplayMode; Flash=[int]$before.flashStatus; Action=$Action; Applied=$false}
+    $identities=@(Get-LcdCatalog $cards $boards)
+    $selected=Select-LcdTarget $identities $Key
+    $gpu=$cards[$selected.Index]
+    $before=Read-CardProfile $selected $cards
+    Assert-LcdAction $before $Action $Apply $Experimental $Key
+    $report=[ordered]@{Action=$Action}
+    foreach ($prop in $before.PSObject.Properties) {$report[$prop.Name]=$prop.Value}
     if ($Action -eq 'Upload') {
         $report['Animated']=$animated
         $report['Bytes']=$bytes.Length
         $report['SHA256']=$Sha256
     }
-    if (!$Apply) { $report | ConvertTo-Json; return }
-    if ($before.flashStatus -ne 0) {throw 'Screen is busy.'}
-    $panel.AutoSwitching=$false
-    if ($Action -eq 'Upload') {
-        Send-LcdPayload $panel $staged $animated $report
-        $Action='UserImage'
+    # Only open the writable interface for a validated, explicit request.
+    if ($Apply) {
+        $panel=[iGameAPI.LCD.CSharp.LCD]::GetGCardLCD($gpu.GPUHandle,$null)
+        if ($null -eq $panel -or $panel.GPUHandle -ne $gpu.GPUHandle -or
+            [string]$panel.Version -ne $before.Controller -or
+            ($before.Controller -eq 'LCD1' -and $panel -isnot [iGameAPI.LCD.CSharp.ILCD1]) -or
+            ($before.Controller -eq 'LCD2' -and $panel -isnot [iGameAPI.LCD.CSharp.ILCD2])) {
+            throw 'LCD interface or target mismatch.'
+        }
+        $live=Read-CardProfile $selected $cards
+        if ($live.Controller -ne $before.Controller) {throw 'Controller changed since preflight.'}
+        Assert-LcdAction $live $Action $Apply $Experimental $Key
+        $display=if ($Action -eq 'Upload') {'UserImage'} else {$Action}
+        $modeName=Get-LcdModeName $before.Controller $display
+        $enumType=if ($before.Controller -eq 'LCD1') {[iGameAPI.Contracts.LCD.LCD1DisplayMode]} else {[iGameAPI.Contracts.LCD.LCD2DisplayMode]}
+        $mode=[Enum]::Parse($enumType,$modeName,$true)
+        $panel.AutoSwitching=$false
+        if ($Action -eq 'Upload') {
+            Send-LcdPayload $panel $staged $animated $report
+            $Action='UserImage'
+        }
+        $panel.CurrentDisplayMode=$mode
+        Start-Sleep -Milliseconds 1500
+        $after=Read-PanelState $gpu.GPUHandle
+        if ($null -eq $after) {throw 'No reply after request. Inspect the panel. Do not retry automatically.'}
+        $report['AfterMode']=[int]$after.currentDisplayMode
+        $report['AfterFlash']=[int]$after.flashStatus
+        if ([string]$after.version -ne $before.Controller -or $after.flashStatus -ne 0 -or
+            ($Action -eq 'UserImage' -and $after.currentDisplayMode -ne 7)) {
+            throw "Mode unconfirmed (mode $($after.currentDisplayMode), status $($after.flashStatus)). Do not retry automatically."
+        }
+        $report['Applied']=$true
+        $report['ModeRequested']=$mode.ToString()
+        $report['UserImageConfirmed']=($Action -eq 'UserImage' -and $after.currentDisplayMode -eq 7)
     }
-    $mode=[Enum]::Parse([iGameAPI.Contracts.LCD.LCD2DisplayMode],$Action,$true)
-    $panel.CurrentDisplayMode=$mode
-    Start-Sleep -Milliseconds 1500
-    $after=Read-PanelState $gpu.GPUHandle
-    $report['AfterMode']=[int]$after.currentDisplayMode
-    $report['AfterFlash']=[int]$after.flashStatus
-    if ($after.version -ne $before.version -or $after.flashStatus -ne 0 -or
-        ($Action -eq 'UserImage' -and $after.currentDisplayMode -ne 7)) {
-        throw "Mode unconfirmed (mode $($after.currentDisplayMode), status $($after.flashStatus)). Do not retry automatically."
-    }
-    $report['Applied']=$true
-    $report['ModeRequested']=$mode.ToString()
-    $report['UserImageConfirmed']=($Action -eq 'UserImage' -and $after.currentDisplayMode -eq 7)
     $report | ConvertTo-Json
 } finally {
     if ($null -ne $panel) {$panel.Close()}

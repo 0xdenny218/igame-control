@@ -5,6 +5,7 @@ param(
     [Parameter(Mandatory)][string]$Destination,
     [ValidateSet('Contain','Crop')][string]$Fit='Contain',
     [string]$Preview,
+    [ValidateSet('480x80','480x128','240x128','800x216')][string]$Canvas,
     [string]$Runtime="$env:LOCALAPPDATA\igame-control\2.0.0.85"
 )
 $ErrorActionPreference='Stop'
@@ -16,6 +17,23 @@ $out=Get-LocalPath $Destination
 if (Test-Path -LiteralPath $out) {throw 'Choose a new output path.'}
 if ($src.Length -gt 33554432 -or $src.Extension -notin '.png','.bmp','.jpg','.jpeg','.gif') {throw 'Use a local PNG, JPEG, BMP or prepared GIF.'}
 $animated=$src.Extension -eq '.gif'
+if ($Canvas) {
+    if ($animated -or $Preview -or [IO.Path]::GetExtension($out) -ne '.png') {
+        throw 'Canvas needs a still image and a new PNG destination. Omit -Preview.'
+    }
+    $size=$Canvas -split 'x'
+    $image=[Drawing.Image]::FromFile($src.FullName)
+    try {
+        if ($image.Width*$image.Height -gt 40000000) {throw 'Resize the image first.'}
+        $render=New-PanelCanvas $image $Fit $size[0] $size[1]
+        try {
+            $png=[IO.File]::Open($out,'CreateNew','Write','None')
+            try { $render.Save($png,[Drawing.Imaging.ImageFormat]::Png) } finally { $png.Dispose() }
+        } finally { $render.Dispose() }
+    } finally { $image.Dispose() }
+    [pscustomobject]@{Path=$out; Canvas=$Canvas; PreviewOnly=$true; Uploadable=$false} | ConvertTo-Json
+    return
+}
 if ($Preview) {
     $Preview=Get-LocalPath $Preview
     if ($animated -or [IO.Path]::GetExtension($Preview) -ne '.png' -or (Test-Path -LiteralPath $Preview)) {

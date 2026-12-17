@@ -10,18 +10,25 @@ function Get-LcdBitmapHeader {
     } finally { $w.Dispose(); $ms.Dispose() }
 }
 
-function ConvertTo-LcdBitmap([Drawing.Image]$Image,[string]$Fit) {
-    $b=[Drawing.Bitmap]::new(480,80,[Drawing.Imaging.PixelFormat]::Format24bppRgb)
+function New-PanelCanvas([Drawing.Image]$Image,[string]$Fit,[int]$Width,[int]$Height) {
+    $b=[Drawing.Bitmap]::new($Width,$Height,[Drawing.Imaging.PixelFormat]::Format24bppRgb)
     $g=[Drawing.Graphics]::FromImage($b)
     try {
         $g.Clear([Drawing.Color]::Black)
         $g.InterpolationMode='HighQualityBicubic'
         $g.PixelOffsetMode='HighQuality'
-        $ratio=[Math]::Min(480.0/$Image.Width,80.0/$Image.Height)
-        if ($Fit -eq 'Crop') { $ratio=[Math]::Max(480.0/$Image.Width,80.0/$Image.Height) }
+        $ratio=[Math]::Min($Width/$Image.Width,$Height/$Image.Height)
+        if ($Fit -eq 'Crop') { $ratio=[Math]::Max($Width/$Image.Width,$Height/$Image.Height) }
         $w=$ratio*$Image.Width
         $h=$ratio*$Image.Height
-        $g.DrawImage($Image,[Drawing.RectangleF]::new((480-$w)/2,(80-$h)/2,$w,$h))
+        $g.DrawImage($Image,[Drawing.RectangleF]::new(($Width-$w)/2,($Height-$h)/2,$w,$h))
+        return $b
+    } catch { $b.Dispose(); throw } finally { $g.Dispose() }
+}
+
+function ConvertTo-LcdBitmap([Drawing.Image]$Image,[string]$Fit) {
+    $b=New-PanelCanvas $Image $Fit 480 80
+    try {
         $out=[byte[]]::new(76866)
         (Get-LcdBitmapHeader).CopyTo($out,0)
         $i=66
@@ -34,7 +41,7 @@ function ConvertTo-LcdBitmap([Drawing.Image]$Image,[string]$Fit) {
             }
         }
         return ,$out
-    } finally { $g.Dispose(); $b.Dispose() }
+    } finally { $b.Dispose() }
 }
 
 function Test-LcdPayload([byte[]]$Bytes) {
