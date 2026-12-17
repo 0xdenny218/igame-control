@@ -1,4 +1,4 @@
 interface:
   display_name: "iGame Control"
-  short_description: "七彩虹显卡小屏换图、动画转码、状态监测与可恢复的功耗调节"
+  short_description: "自动识别七彩虹显卡与小屏，按兼容性预览、换图、监测和调节功耗"
   default_prompt: "用 $igame-control 检查我的显卡型号、小屏兼容性和当前功耗，先不要修改设置。"
