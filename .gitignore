@@ -1,0 +1,20 @@
+# Keep local media, receipts, runtime and third-party binaries out of Git.
+*.exe
+*.dll
+*.sys
+*.zip
+*.bmp
+*.savi
+*.gif
+*.mp4
+*.png
+*.jpeg
+*.jpg
+*.json
+*.log
+*.yuv
+*.avi
+runtime/
+work/
+.DS_Store
+Thumbs.db
